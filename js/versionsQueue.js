@@ -6,6 +6,84 @@ const dblistener = require('./dblistener.js');
 const { cleanupDocument } = require('./utils.js');
 
 /**
+ * Internal settings (not configurable by the user of the plugin, only overridden by the tests).
+ */
+const settings = {
+  /** max delay between 2 retries (the delay doubles after every retry: 0.5s, 1s, 2s, 4s, ...) */
+  maxRetryDelayMs: 60_000,
+  /** max time to wait for a response body before giving up on reading it */
+  bodyReadTimeoutMs: 10_000,
+  /** max number of bytes of a response body that will be logged */
+  logBodyMaxBytes: 2_000,
+};
+
+/**
+ * The delay before the next retry: exponential backoff, but never more than maxRetryDelayMs
+ * (otherwise, after a long outage of the /versions api, it could take hours or even days
+ * before the next attempt).
+ *
+ * @param {number} attempt (0 for the first retry)
+ * @returns {number} delay in ms
+ */
+function retryDelay(attempt) {
+  return Math.min(Math.pow(2, attempt) * 500, settings.maxRetryDelayMs);
+}
+
+/**
+ * Read the body of a fetch Response as text, but never wait longer than timeoutMs
+ * (a server could send the headers and then stall while sending the body),
+ * and optionally stop reading after maxBytes.
+ *
+ * @param {Response} response
+ * @param {number} timeoutMs
+ * @param {number} [maxBytes] if set, the result will be truncated to (about) this many bytes
+ * @returns {Promise<string>}
+ */
+async function readBodyText(response, timeoutMs, maxBytes = undefined) {
+  if (!response.body) return '';
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let text = '';
+  let size = 0;
+  let truncated = false;
+  /** @type {NodeJS.Timeout | undefined} */
+  let timer;
+  const timeout = new Promise((_resolve, reject) => {
+    timer = setTimeout(
+      () => reject(new Error(`timeout after ${timeoutMs}ms while reading the response body`)),
+      timeoutMs,
+    );
+  });
+  try {
+    while (true) {
+      const { done, value } = await Promise.race([reader.read(), timeout]);
+      if (done) break;
+      text += decoder.decode(value, { stream: true });
+      size += value.byteLength;
+      if (maxBytes !== undefined && size > maxBytes) {
+        truncated = true;
+        break;
+      }
+    }
+    text += decoder.decode();
+  } finally {
+    clearTimeout(timer);
+    // stop the download of the rest of the body (if any)
+    reader.cancel().catch(() => {});
+  }
+  return truncated ? `${text.slice(0, maxBytes)}... (truncated)` : text;
+}
+
+/**
+ * @param {string} text
+ * @param {number} maxLength
+ * @returns {string}
+ */
+function truncate(text, maxLength) {
+  return text.length > maxLength ? `${text.slice(0, maxLength)}... (truncated)` : text;
+}
+
+/**
  * @typedef {import('sri4node')} TSri4Node
  * @typedef {import('sri4node').TSriConfig} TSriConfig
  * @typedef {import('sri4node').TPluginConfig} TPluginConfig
@@ -40,39 +118,78 @@ const putVersion = async function (sri4node, pluginConfig, db, versionApiDoc) {
 
       // retry options
       retryDelay: function (attempt, _error, _response) {
-        return Math.pow(2, attempt) * 500; // 500, 1000, 2000, 4000
+        return retryDelay(attempt);
       },
-      retryOn: function (attempt, error, response) {
+      retryOn: async function (attempt, error, response) {
         // retry on any network error, or 5xx status codes
         if (error !== null || response.status >= 500) {
+          let reason;
+          if (error) {
+            reason = error;
+          } else {
+            let responseText;
+            try {
+              responseText = await readBodyText(
+                response,
+                settings.bodyReadTimeoutMs,
+                settings.logBodyMaxBytes,
+              );
+            } catch (e) {
+              responseText = `<could not read response body: ${e?.message ?? e}>`;
+            }
+            reason = `response status ${response.status} ${response.statusText}: ${responseText}`;
+          }
           console.log(
-            `[sri-audit] retrying ${url}, attempt number ${attempt + 1} caused by ${
-              error
-                ? error
-                : `response status ${response.status} ${response.statusText}: ${response.text()}`
-            }`,
+            `[sri-audit] retrying ${url}, attempt number ${attempt + 1} caused by ${reason}`,
           );
           return true;
         }
+        return false;
       },
     });
 
-    const body =
-      resp.headers.get('content-type') === 'application/json; charset=utf-8'
-        ? await resp.json()
-        : await resp.text();
-
     if (resp.status === 201 || resp.status === 200) {
+      // we don't need the body
+      resp.body?.cancel().catch(() => {});
       await db.any('DELETE FROM "versionsQueue" WHERE key = $1', versionApiDoc.key);
       sri4node.debug('sri-audit', '[putVersion] success');
     } else {
-      if (body && body.errors && body.errors.some(({ code }) => code === 'same.version')) {
+      const contentType = (resp.headers.get('content-type') ?? '').toLowerCase();
+      let bodyText;
+      try {
+        bodyText = await readBodyText(resp, settings.bodyReadTimeoutMs);
+      } catch (e) {
+        // the api did answer (with an error status code), so don't let this end up in the
+        // 'could not connect' catch below
+        bodyText = `<could not read response body: ${e?.message ?? e}>`;
+      }
+      /** @type {any} */
+      let body = bodyText;
+      if (contentType.includes('json') && bodyText.length > 0) {
+        try {
+          body = JSON.parse(bodyText);
+        } catch (e) {
+          // not valid json: keep the text
+        }
+      }
+
+      if (
+        Array.isArray(body?.errors) &&
+        body.errors.some((error) => error?.code === 'same.version')
+      ) {
         await db.any('DELETE FROM "versionsQueue" WHERE key = $1', versionApiDoc.key);
         sri4node.debug('sri-audit', '[sri-audit] version was same version.');
       } else {
         sri4node.error(
           `[putVersion] WARNING: putting doc with key ${versionApiDoc.key} failed with status code: ${resp.status}`,
-          body && body.errors ? JSON.stringify(body.errors, null, 2) : '',
+          truncate(
+            body && body.errors
+              ? JSON.stringify(body.errors, null, 2)
+              : typeof body === 'string'
+                ? body
+                : JSON.stringify(body),
+            settings.logBodyMaxBytes,
+          ),
         );
       }
     }
@@ -202,4 +319,11 @@ exports = module.exports = {
   close: async () => {
     dblistener.close();
   },
+
+  /**
+   * Only exported for testing purposes.
+   */
+  _putVersion: putVersion,
+  _retryDelay: retryDelay,
+  _settings: settings,
 };

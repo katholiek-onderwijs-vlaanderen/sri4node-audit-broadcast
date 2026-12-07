@@ -13,8 +13,6 @@ cfr. [keepachangelog.com](https://keepachangelog.com/en/1.1.0/)
 
 ### Added
 
-- automatically remove properties that are not defined in the schema (or add an option to make it behave this way)
-
 ### Changed
 
 ### Deprecated
@@ -22,6 +20,19 @@ cfr. [keepachangelog.com](https://keepachangelog.com/en/1.1.0/)
 ### Removed
 
 ### Fixed
+
+## [v2.3.14] - 2026-12-7
+
+### Changed
+
+- the delay between 2 retries (when the /versions api is unreachable or returns a 5xx status code) is now capped at 60 seconds. Before, the delay kept doubling, so after a long outage it could take hours or even days before a version was sent again.
+
+### Fixed
+
+- when retrying a failed PUT to the /versions api, the response body is now awaited before logging it (instead of logging `[object Promise]`)
+- reading a response body from the /versions api can no longer hang forever (timeout of 10s), and logged response bodies are truncated
+- a JSON response from the /versions api is now recognized regardless of the exact content-type header (e.g. `application/json` without charset), so a 'same.version' error is no longer missed
+- an unexpected `errors` property in an error response from the /versions api (not an array, or containing null) no longer causes a TypeError (which was logged as 'Could not connect to the /versions Api!')
 
 ## [v2.3.13] - 2026-11-12
 
