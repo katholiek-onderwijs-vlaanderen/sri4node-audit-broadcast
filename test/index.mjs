@@ -16,6 +16,11 @@ const auditPluginCJS = await import('../js/index.js');
 import * as auditPluginESM from '../js/index.mjs';
 
 const { setByPath, cleanupDocument } = await import('../js/utils.js');
+const {
+  _putVersion: putVersion,
+  _retryDelay: retryDelay,
+  _settings: versionsQueueSettings,
+} = (await import('../js/versionsQueue.js')).default;
 
 // const { default: sri4nodeAuditBroadcastPluginFactory } = await import('../js/index.js');
 
@@ -209,6 +214,281 @@ describe('======== Unit tests ========', () => {
           { a: 3, b: 'test3' },
         ],
       });
+    });
+  });
+});
+
+function createFakeDb() {
+  return { any: sinon.stub().resolves([]) };
+}
+
+function createFakeSri4node() {
+  return {
+    debug: () => {},
+    error: sinon.spy(),
+    utils: { urlToTypeAndKey: (url) => ({ type: '/documents', key: url.split('/').pop() }) },
+  };
+}
+
+/**
+ * @param {import('sinon').SinonStub} consoleLogStub
+ * @param {string} text
+ */
+function logLinesContaining(consoleLogStub, text) {
+  return consoleLogStub.args.map((args) => args.join(' ')).filter((line) => line.includes(text));
+}
+
+describe('versionsQueue', function () {
+  describe('retryDelay', () => {
+    it('should double the delay after every retry', () => {
+      assert.deepEqual(
+        [0, 1, 2, 3, 4].map((attempt) => retryDelay(attempt)),
+        [500, 1000, 2000, 4000, 8000],
+      );
+    });
+
+    it('should never wait longer than 60 seconds between 2 retries', () => {
+      assert.equal(retryDelay(6), 32000);
+      assert.equal(retryDelay(7), 60000); // would be 64000 without the maximum
+      assert.equal(retryDelay(20), 60000); // would be about 6 days without the maximum
+      assert.equal(retryDelay(5000), 60000); // would be Infinity without the maximum
+    });
+  });
+
+  describe('putVersion (with a fake /versions api)', function () {
+    this.timeout(10000);
+
+    /** @type {Server} */
+    let fakeVersionApiServer;
+    let versionApiBase;
+    let requestCount = 0;
+    /**
+     * The handler for the PUT requests, can be changed in every test.
+     * @type {(req: import('express').Request, res: import('express').Response, requestNumber: number) => void}
+     */
+    let handler;
+    const errorBody = 'Version API is temporarily down for maintenance';
+    const defaultSettings = { ...versionsQueueSettings };
+    const versionApiDoc = {
+      key: 'abc-123',
+      resource: '/documents/1',
+      timestamp: '2024-03-27T13:35:16.651Z',
+      document: { key: 1 },
+    };
+
+    before(async () => {
+      const app = express();
+      app.put('/versions/:key', (req, res) => {
+        requestCount += 1;
+        handler(req, res, requestCount);
+      });
+      fakeVersionApiServer = await new Promise((resolve) => {
+        const server = app.listen(0, () => resolve(server));
+      });
+      versionApiBase = `http://localhost:${fakeVersionApiServer.address().port}`;
+    });
+
+    after(() => {
+      fakeVersionApiServer.closeAllConnections();
+      fakeVersionApiServer.close();
+    });
+
+    beforeEach(() => {
+      requestCount = 0;
+      handler = (req, res) => res.status(201).json({ key: req.params.key });
+    });
+
+    afterEach(() => {
+      sinon.restore();
+      Object.assign(versionsQueueSettings, defaultSettings);
+      // make sure no stalled responses are left behind
+      fakeVersionApiServer.closeAllConnections();
+    });
+
+    it('should log the (awaited) response body when retrying after a 5xx error', async () => {
+      handler = (req, res, requestNumber) =>
+        requestNumber === 1
+          ? res.status(503).type('text/plain').send(errorBody)
+          : res.status(201).json({ key: req.params.key });
+      const consoleLogStub = sinon.stub(console, 'log');
+      const fakeSri4node = createFakeSri4node();
+      const fakeDb = createFakeDb();
+
+      await putVersion(fakeSri4node, { versionApiBase }, fakeDb, versionApiDoc);
+
+      const retryLogLines = logLinesContaining(consoleLogStub, '[sri-audit] retrying');
+      consoleLogStub.restore();
+
+      assert.equal(requestCount, 2, 'expected one failed request and one successful retry');
+      assert.lengthOf(retryLogLines, 1);
+      assert.include(retryLogLines[0], `response status 503 Service Unavailable: ${errorBody}`);
+      assert.notInclude(retryLogLines[0], '[object Promise]');
+      sinon.assert.notCalled(fakeSri4node.error);
+      sinon.assert.calledWith(fakeDb.any, 'DELETE FROM "versionsQueue" WHERE key = $1', 'abc-123');
+    });
+
+    it('should truncate very long response bodies in the retry log', async () => {
+      versionsQueueSettings.logBodyMaxBytes = 100;
+      handler = (req, res, requestNumber) =>
+        requestNumber === 1
+          ? res.status(503).type('text/plain').send('x'.repeat(100_000))
+          : res.status(201).json({ key: req.params.key });
+      const consoleLogStub = sinon.stub(console, 'log');
+
+      await putVersion(createFakeSri4node(), { versionApiBase }, createFakeDb(), versionApiDoc);
+
+      const retryLogLines = logLinesContaining(consoleLogStub, '[sri-audit] retrying');
+      consoleLogStub.restore();
+
+      assert.lengthOf(retryLogLines, 1);
+      assert.include(retryLogLines[0], '... (truncated)');
+      assert.isBelow(retryLogLines[0].length, 500);
+    });
+
+    it('should not hang when a 5xx response body stalls while retrying', async () => {
+      versionsQueueSettings.bodyReadTimeoutMs = 200;
+      handler = (req, res, requestNumber) => {
+        if (requestNumber === 1) {
+          // send the headers and part of the body, but never finish the response
+          res.status(502).type('text/plain');
+          res.write('partial body');
+        } else {
+          res.status(201).json({ key: req.params.key });
+        }
+      };
+      const consoleLogStub = sinon.stub(console, 'log');
+      const fakeDb = createFakeDb();
+
+      await putVersion(createFakeSri4node(), { versionApiBase }, fakeDb, versionApiDoc);
+
+      const retryLogLines = logLinesContaining(consoleLogStub, '[sri-audit] retrying');
+      consoleLogStub.restore();
+
+      assert.equal(requestCount, 2);
+      assert.lengthOf(retryLogLines, 1);
+      assert.include(retryLogLines[0], 'response status 502');
+      assert.include(retryLogLines[0], 'could not read response body: timeout after 200ms');
+      sinon.assert.calledOnce(fakeDb.any);
+    });
+
+    it('should not hang when the body of a 4xx response stalls', async () => {
+      versionsQueueSettings.bodyReadTimeoutMs = 200;
+      handler = (_req, res) => {
+        res.status(400).type('application/json');
+        res.write('{"errors": [');
+      };
+      const fakeSri4node = createFakeSri4node();
+      const fakeDb = createFakeDb();
+
+      await putVersion(fakeSri4node, { versionApiBase }, fakeDb, versionApiDoc);
+
+      sinon.assert.calledOnce(fakeSri4node.error);
+      // the real status code should be logged, not a 'could not connect' error
+      assert.include(fakeSri4node.error.args[0][0], 'failed with status code: 400');
+      assert.notInclude(fakeSri4node.error.args[0][0], 'Could not connect');
+      assert.include(
+        fakeSri4node.error.args[0][1],
+        'could not read response body: timeout after 200ms',
+      );
+      sinon.assert.notCalled(fakeDb.any);
+    });
+
+    it('should remove the version from the queue on success, even if the response body stalls', async () => {
+      versionsQueueSettings.bodyReadTimeoutMs = 200;
+      handler = (_req, res) => {
+        res.status(201).type('application/json');
+        res.write('{"key": ');
+      };
+      const fakeSri4node = createFakeSri4node();
+      const fakeDb = createFakeDb();
+
+      await putVersion(fakeSri4node, { versionApiBase }, fakeDb, versionApiDoc);
+
+      sinon.assert.notCalled(fakeSri4node.error);
+      sinon.assert.calledWith(fakeDb.any, 'DELETE FROM "versionsQueue" WHERE key = $1', 'abc-123');
+    });
+
+    ['application/json', 'Application/JSON; charset=UTF-8', 'application/problem+json'].forEach(
+      (contentType) => {
+        it(`should detect 'same.version' when the content-type is '${contentType}'`, async () => {
+          handler = (_req, res) => {
+            res.statusCode = 409;
+            // use setHeader + end, so express does not add a charset
+            res.setHeader('Content-Type', contentType);
+            res.end(JSON.stringify({ errors: [{ code: 'same.version' }] }));
+          };
+          const fakeSri4node = createFakeSri4node();
+          const fakeDb = createFakeDb();
+
+          await putVersion(fakeSri4node, { versionApiBase }, fakeDb, versionApiDoc);
+
+          sinon.assert.notCalled(fakeSri4node.error);
+          sinon.assert.calledWith(
+            fakeDb.any,
+            'DELETE FROM "versionsQueue" WHERE key = $1',
+            'abc-123',
+          );
+        });
+      },
+    );
+
+    [
+      ['errors is an object instead of an array', { errors: { code: 'same.version' } }],
+      ['errors contains null', { errors: [null] }],
+      ['errors contains a string', { errors: ['something went wrong'] }],
+    ].forEach(([description, responseBody]) => {
+      it(`should log the real error (not 'could not connect') when ${description}`, async () => {
+        handler = (_req, res) => res.status(409).json(responseBody);
+        const fakeSri4node = createFakeSri4node();
+        const fakeDb = createFakeDb();
+
+        await putVersion(fakeSri4node, { versionApiBase }, fakeDb, versionApiDoc);
+
+        sinon.assert.calledOnce(fakeSri4node.error);
+        assert.include(fakeSri4node.error.args[0][0], 'failed with status code: 409');
+        sinon.assert.notCalled(fakeDb.any);
+      });
+    });
+
+    it("should still detect 'same.version' when errors also contains null entries", async () => {
+      handler = (_req, res) => res.status(409).json({ errors: [null, { code: 'same.version' }] });
+      const fakeSri4node = createFakeSri4node();
+      const fakeDb = createFakeDb();
+
+      await putVersion(fakeSri4node, { versionApiBase }, fakeDb, versionApiDoc);
+
+      sinon.assert.notCalled(fakeSri4node.error);
+      sinon.assert.calledWith(fakeDb.any, 'DELETE FROM "versionsQueue" WHERE key = $1', 'abc-123');
+    });
+
+    it('should log the errors of a 4xx response and keep the version in the queue', async () => {
+      handler = (_req, res) => res.status(400).json({ errors: [{ code: 'invalid.document' }] });
+      const fakeSri4node = createFakeSri4node();
+      const fakeDb = createFakeDb();
+
+      await putVersion(fakeSri4node, { versionApiBase }, fakeDb, versionApiDoc);
+
+      sinon.assert.calledOnce(fakeSri4node.error);
+      assert.include(fakeSri4node.error.args[0][0], 'failed with status code: 400');
+      assert.include(fakeSri4node.error.args[0][1], 'invalid.document');
+      sinon.assert.notCalled(fakeDb.any);
+    });
+
+    it('should log (a truncated version of) a non-json error body', async () => {
+      versionsQueueSettings.logBodyMaxBytes = 100;
+      handler = (_req, res) =>
+        res
+          .status(404)
+          .type('text/html')
+          .send('<html>' + 'x'.repeat(10_000));
+      const fakeSri4node = createFakeSri4node();
+
+      await putVersion(fakeSri4node, { versionApiBase }, createFakeDb(), versionApiDoc);
+
+      sinon.assert.calledOnce(fakeSri4node.error);
+      assert.include(fakeSri4node.error.args[0][1], '<html>');
+      assert.include(fakeSri4node.error.args[0][1], '... (truncated)');
+      assert.isBelow(fakeSri4node.error.args[0][1].length, 200);
     });
   });
 });
