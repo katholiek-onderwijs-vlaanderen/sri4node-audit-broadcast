@@ -54,9 +54,11 @@ const doAudit = async function (
       try {
         await tx.any('INSERT INTO "versionsQueue" VALUES ($1, $2)', [auditItem.key, auditItem]);
       } catch (reason) {
-        sri4node.error(
-          `[sri-audit] doAudit(...): put version to database failed for resource: ${permalink} with error ${reason}`,
-        );
+        // pass one object, so sri4node logs the error structured (including its stack and cause)
+        sri4node.error({
+          msg: `[sri-audit] doAudit(...): put version to database failed for resource: ${permalink}`,
+          error: reason,
+        });
         throw new sriRequest.SriError({
           status: 500,
           errors: [

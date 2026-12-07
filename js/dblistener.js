@@ -35,7 +35,8 @@ async function onNotification(data) {
 function setListeners(client) {
   client.on('notification', onNotification);
   return connection.none('LISTEN $1~', channelName).catch((error) => {
-    sri4node.error(error); // unlikely to ever happen
+    // unlikely to ever happen
+    sri4node.error({ msg: `[sri-audit] LISTEN on channel ${channelName} failed`, error });
   });
 }
 
