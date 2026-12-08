@@ -18,6 +18,7 @@ import * as auditPluginESM from '../js/index.mjs';
 const { setByPath, cleanupDocument } = await import('../js/utils.js');
 const {
   _putVersion: putVersion,
+  _runJob: runJob,
   _retryDelay: retryDelay,
   _settings: versionsQueueSettings,
 } = (await import('../js/versionsQueue.js')).default;
@@ -231,6 +232,45 @@ function createFakeSri4node() {
 }
 
 /**
+ * sri4node.error only logs its FIRST argument, so the plugin must put everything in one string.
+ * This asserts that sri4node.error has been called exactly once, with exactly one argument,
+ * and returns that (string) argument.
+ *
+ * @param {{ error: import('sinon').SinonSpy }} fakeSri4node
+ * @returns {string}
+ */
+function theLoggedError(fakeSri4node) {
+  sinon.assert.calledOnce(fakeSri4node.error);
+  assert.lengthOf(
+    fakeSri4node.error.args[0],
+    1,
+    'sri4node.error only logs its first argument, so it should be called with a single argument',
+  );
+  assert.isString(fakeSri4node.error.args[0][0]);
+  return fakeSri4node.error.args[0][0];
+}
+
+/**
+ * Like theLoggedError, but for errors that are logged as ONE object { msg, error }, so that
+ * sri4node.error can log the error structured (including its stack and cause).
+ *
+ * @param {{ error: import('sinon').SinonSpy }} fakeSri4node
+ * @returns {{ msg: string, error: any }}
+ */
+function theLoggedErrorObject(fakeSri4node) {
+  sinon.assert.calledOnce(fakeSri4node.error);
+  assert.lengthOf(
+    fakeSri4node.error.args[0],
+    1,
+    'sri4node.error only logs its first argument, so it should be called with a single argument',
+  );
+  const logged = fakeSri4node.error.args[0][0];
+  assert.isObject(logged);
+  assert.isString(logged.msg);
+  return logged;
+}
+
+/**
  * @param {import('sinon').SinonStub} consoleLogStub
  * @param {string} text
  */
@@ -262,6 +302,7 @@ describe('versionsQueue', function () {
     let fakeVersionApiServer;
     let versionApiBase;
     let requestCount = 0;
+    let redirectTargetRequestCount = 0;
     /**
      * The handler for the PUT requests, can be changed in every test.
      * @type {(req: import('express').Request, res: import('express').Response, requestNumber: number) => void}
@@ -282,6 +323,17 @@ describe('versionsQueue', function () {
         requestCount += 1;
         handler(req, res, requestCount);
       });
+      // what the oauth valve redirects unauthenticated requests to (only GET is supported there,
+      // so following the redirect of a PUT results in a 404 'Cannot PUT /versions/<key>/oauth')
+      app.all('/versions/:key/oauth', (req, res) => {
+        redirectTargetRequestCount += 1;
+        res
+          .status(404)
+          .type('text/html')
+          .send(
+            `<!DOCTYPE html><html><body><pre>Cannot ${req.method} ${req.path}</pre></body></html>`,
+          );
+      });
       fakeVersionApiServer = await new Promise((resolve) => {
         const server = app.listen(0, () => resolve(server));
       });
@@ -295,6 +347,7 @@ describe('versionsQueue', function () {
 
     beforeEach(() => {
       requestCount = 0;
+      redirectTargetRequestCount = 0;
       handler = (req, res) => res.status(201).json({ key: req.params.key });
     });
 
@@ -382,14 +435,11 @@ describe('versionsQueue', function () {
 
       await putVersion(fakeSri4node, { versionApiBase }, fakeDb, versionApiDoc);
 
-      sinon.assert.calledOnce(fakeSri4node.error);
-      // the real status code should be logged, not a 'could not connect' error
-      assert.include(fakeSri4node.error.args[0][0], 'failed with status code: 400');
-      assert.notInclude(fakeSri4node.error.args[0][0], 'Could not connect');
-      assert.include(
-        fakeSri4node.error.args[0][1],
-        'could not read response body: timeout after 200ms',
-      );
+      const loggedError = theLoggedError(fakeSri4node);
+      // the real status code should be logged, not the catch-all error
+      assert.include(loggedError, 'failed with status code: 400');
+      assert.notInclude(loggedError, 'failed to send version');
+      assert.include(loggedError, 'could not read response body: timeout after 200ms');
       sinon.assert.notCalled(fakeDb.any);
     });
 
@@ -437,15 +487,14 @@ describe('versionsQueue', function () {
       ['errors contains null', { errors: [null] }],
       ['errors contains a string', { errors: ['something went wrong'] }],
     ].forEach(([description, responseBody]) => {
-      it(`should log the real error (not 'could not connect') when ${description}`, async () => {
+      it(`should log the real error (not the catch-all error) when ${description}`, async () => {
         handler = (_req, res) => res.status(409).json(responseBody);
         const fakeSri4node = createFakeSri4node();
         const fakeDb = createFakeDb();
 
         await putVersion(fakeSri4node, { versionApiBase }, fakeDb, versionApiDoc);
 
-        sinon.assert.calledOnce(fakeSri4node.error);
-        assert.include(fakeSri4node.error.args[0][0], 'failed with status code: 409');
+        assert.include(theLoggedError(fakeSri4node), 'failed with status code: 409');
         sinon.assert.notCalled(fakeDb.any);
       });
     });
@@ -468,9 +517,9 @@ describe('versionsQueue', function () {
 
       await putVersion(fakeSri4node, { versionApiBase }, fakeDb, versionApiDoc);
 
-      sinon.assert.calledOnce(fakeSri4node.error);
-      assert.include(fakeSri4node.error.args[0][0], 'failed with status code: 400');
-      assert.include(fakeSri4node.error.args[0][1], 'invalid.document');
+      const loggedError = theLoggedError(fakeSri4node);
+      assert.include(loggedError, 'failed with status code: 400');
+      assert.include(loggedError, 'invalid.document');
       sinon.assert.notCalled(fakeDb.any);
     });
 
@@ -485,10 +534,161 @@ describe('versionsQueue', function () {
 
       await putVersion(fakeSri4node, { versionApiBase }, createFakeDb(), versionApiDoc);
 
-      sinon.assert.calledOnce(fakeSri4node.error);
-      assert.include(fakeSri4node.error.args[0][1], '<html>');
-      assert.include(fakeSri4node.error.args[0][1], '... (truncated)');
-      assert.isBelow(fakeSri4node.error.args[0][1].length, 200);
+      const loggedError = theLoggedError(fakeSri4node);
+      assert.include(loggedError, 'failed with status code: 404');
+      assert.include(loggedError, '<html>');
+      assert.include(loggedError, '... (truncated)');
+      assert.isBelow(loggedError.length, 300);
+    });
+
+    it('should log the full (html) body of a 404, like express returns for an unknown route', async () => {
+      handler = (req, res) =>
+        res
+          .status(404)
+          .type('text/html')
+          .send(
+            `<!DOCTYPE html><html><body><pre>Cannot PUT ${req.originalUrl}</pre></body></html>`,
+          );
+      const fakeSri4node = createFakeSri4node();
+      const fakeDb = createFakeDb();
+
+      await putVersion(fakeSri4node, { versionApiBase }, fakeDb, versionApiDoc);
+
+      const loggedError = theLoggedError(fakeSri4node);
+      assert.include(loggedError, 'failed with status code: 404');
+      assert.include(loggedError, 'Cannot PUT /versions/abc-123');
+      sinon.assert.notCalled(fakeDb.any);
+    });
+
+    it('should log a 4xx with an empty body without failing', async () => {
+      handler = (_req, res) => res.status(404).end();
+      const fakeSri4node = createFakeSri4node();
+      const fakeDb = createFakeDb();
+
+      await putVersion(fakeSri4node, { versionApiBase }, fakeDb, versionApiDoc);
+
+      const loggedError = theLoggedError(fakeSri4node);
+      assert.include(loggedError, 'failed with status code: 404: <empty body>');
+      assert.notInclude(loggedError, 'redirected', 'there was no redirect');
+      assert.notInclude(loggedError, 'failed to send version');
+      sinon.assert.notCalled(fakeDb.any);
+    });
+
+    it('should log the body of the 404 when a redirect (e.g. to an oauth login page) is followed', async () => {
+      handler = (req, res) => res.redirect(302, `/versions/${req.params.key}/oauth?state=xyz`);
+      const fakeSri4node = createFakeSri4node();
+      const fakeDb = createFakeDb();
+
+      await putVersion(fakeSri4node, { versionApiBase }, fakeDb, versionApiDoc);
+
+      assert.equal(redirectTargetRequestCount, 1, 'the redirect should have been followed');
+      const loggedError = theLoggedError(fakeSri4node);
+      assert.include(loggedError, 'failed with status code: 404');
+      assert.include(
+        loggedError,
+        `after being redirected to ${versionApiBase}/versions/abc-123/oauth,`,
+      );
+      assert.notInclude(loggedError, 'state=xyz', 'the query string should not be logged');
+      assert.include(loggedError, 'Cannot PUT /versions/abc-123/oauth');
+      // the version must stay in the queue, so it can be sent again later
+      sinon.assert.notCalled(fakeDb.any);
+    });
+
+    it("should not claim that sending failed when only removing the version from the queue fails (after a 'same.version')", async () => {
+      handler = (_req, res) => res.status(409).json({ errors: [{ code: 'same.version' }] });
+      const fakeSri4node = createFakeSri4node();
+      const fakeDb = { any: sinon.stub().rejects(new Error('db hiccup')) };
+
+      await putVersion(fakeSri4node, { versionApiBase }, fakeDb, versionApiDoc);
+
+      const { msg, error } = theLoggedErrorObject(fakeSri4node);
+      assert.include(msg, 'was sent to the /versions Api, but could not be removed');
+      assert.notInclude(msg, 'failed to send version');
+      assert.equal(error.message, 'db hiccup');
+    });
+
+    it('should not claim that sending failed when only removing the version from the queue fails (after a 201)', async () => {
+      const fakeSri4node = createFakeSri4node();
+      const fakeDb = { any: sinon.stub().rejects(new Error('db hiccup')) };
+
+      await putVersion(fakeSri4node, { versionApiBase }, fakeDb, versionApiDoc);
+
+      assert.equal(requestCount, 1);
+      const { msg, error } = theLoggedErrorObject(fakeSri4node);
+      assert.include(
+        msg,
+        'version with key abc-123 was sent to the /versions Api, but could not be removed from the versionsQueue',
+      );
+      assert.notInclude(msg, 'Could not connect');
+      assert.notInclude(msg, 'failed to send version');
+      assert.equal(error.message, 'db hiccup');
+    });
+
+    it('should log the error (as an object, together with the message) when sending the version throws an unexpected error', async () => {
+      // network errors are retried forever (see retryOn), so trigger the catch-all in another way
+      const fakeSri4node = createFakeSri4node();
+      fakeSri4node.utils.urlToTypeAndKey = () => {
+        throw new Error('unexpected failure in urlToTypeAndKey');
+      };
+      const fakeDb = createFakeDb();
+
+      await putVersion(fakeSri4node, { versionApiBase }, fakeDb, versionApiDoc);
+
+      const { msg, error } = theLoggedErrorObject(fakeSri4node);
+      assert.include(msg, 'failed to send version with key abc-123 to the /versions Api');
+      assert.notInclude(msg, 'Could not connect');
+      assert.instanceOf(error, Error);
+      assert.equal(error.message, 'unexpected failure in urlToTypeAndKey');
+      assert.equal(requestCount, 0);
+      sinon.assert.notCalled(fakeDb.any);
+    });
+  });
+
+  describe('runJob', function () {
+    it('should log the error (as an object, together with the message) when the job cannot be loaded from the db', async () => {
+      const fakeSri4node = createFakeSri4node();
+      const fakeDb = { one: sinon.stub().rejects(new Error('No data returned from the query.')) };
+
+      await runJob(fakeSri4node, {}, fakeDb, 'abc-123');
+
+      const { msg, error } = theLoggedErrorObject(fakeSri4node);
+      assert.include(msg, 'failed to handle job abc-123');
+      assert.instanceOf(error, Error);
+      assert.equal(error.message, 'No data returned from the query.');
+    });
+
+    it('should log something useful when the rejection is not an Error object', async () => {
+      const fakeSri4node = createFakeSri4node();
+      const fakeDb = { one: sinon.stub().callsFake(() => Promise.reject('some string')) };
+
+      await runJob(fakeSri4node, {}, fakeDb, 'abc-123');
+
+      const { msg, error } = theLoggedErrorObject(fakeSri4node);
+      assert.include(msg, 'failed to handle job abc-123');
+      assert.equal(error, 'some string');
+    });
+
+    it("should (with the real sri4node.error) log the error's message, stack and cause", async () => {
+      const consoleErrorStub = sinon.stub(console, 'error');
+      try {
+        const fakeSri4node = { ...createFakeSri4node(), error: sri4node.error };
+        const fakeDb = {
+          one: sinon
+            .stub()
+            .rejects(new TypeError('fetch failed', { cause: new Error('connect ECONNRESET') })),
+        };
+
+        await runJob(fakeSri4node, {}, fakeDb, 'abc-123');
+
+        sinon.assert.calledOnce(consoleErrorStub);
+        const logged = consoleErrorStub.args[0].join(' ');
+        assert.include(logged, 'failed to handle job abc-123');
+        assert.include(logged, 'fetch failed');
+        assert.include(logged, '    at ', 'the stack should be logged');
+        assert.include(logged, 'connect ECONNRESET', 'the cause should be logged');
+      } finally {
+        consoleErrorStub.restore();
+      }
     });
   });
 });

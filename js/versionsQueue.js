@@ -92,6 +92,54 @@ function truncate(text, maxLength) {
  */
 
 /**
+ * When fetch followed one or more redirects, the final status code belongs to another url than the
+ * one we sent the PUT to (for example a login page of an oauth valve when the request was not
+ * authenticated), so that should be clear in the log.
+ * The query string is left out, because it may contain things like an oauth state or client id.
+ *
+ * @param {Response} resp
+ * @returns {string}
+ */
+function redirectedInfo(resp) {
+  if (!resp.redirected) {
+    return '';
+  }
+  let finalUrl;
+  try {
+    const url = new URL(resp.url);
+    finalUrl = url.origin + url.pathname;
+  } catch {
+    finalUrl = '<unknown url>';
+  }
+  return ` (after being redirected to ${finalUrl}, which may indicate that the request was not authenticated)`;
+}
+
+/**
+ * Remove a version from the versionsQueue after the /versions api has accepted it (or already had it).
+ * A failure is logged here (and not in the catch-all of putVersion), because the version WAS sent,
+ * so the /versions api is not the problem. The version stays in the queue and will be sent again
+ * at the next startup, which is harmless ('same.version').
+ *
+ * @param {TSri4Node} sri4node
+ * @param {*} db
+ * @param {string} key
+ */
+async function removeFromVersionsQueue(sri4node, db, key) {
+  try {
+    await db.any('DELETE FROM "versionsQueue" WHERE key = $1', key);
+  } catch (error) {
+    // sri4node.error only logs its first argument, so pass one object (it will log the error
+    // structured, including its stack and cause)
+    sri4node.error({
+      msg:
+        `[putVersion] WARNING: version with key ${key} was sent to the /versions Api, but could not be ` +
+        'removed from the versionsQueue (it will be sent again at the next startup)!',
+      error,
+    });
+  }
+}
+
+/**
  * @param {TSri4Node} sri4node
  * @param {TSri4NodeAuditBroadcastPluginConfig} pluginConfig
  * @param {import('./index.d.ts').TSriVersionResource} versionApiDoc
@@ -151,7 +199,7 @@ const putVersion = async function (sri4node, pluginConfig, db, versionApiDoc) {
     if (resp.status === 201 || resp.status === 200) {
       // we don't need the body
       resp.body?.cancel().catch(() => {});
-      await db.any('DELETE FROM "versionsQueue" WHERE key = $1', versionApiDoc.key);
+      await removeFromVersionsQueue(sri4node, db, versionApiDoc.key);
       sri4node.debug('sri-audit', '[putVersion] success');
     } else {
       const contentType = (resp.headers.get('content-type') ?? '').toLowerCase();
@@ -160,7 +208,7 @@ const putVersion = async function (sri4node, pluginConfig, db, versionApiDoc) {
         bodyText = await readBodyText(resp, settings.bodyReadTimeoutMs);
       } catch (e) {
         // the api did answer (with an error status code), so don't let this end up in the
-        // 'could not connect' catch below
+        // catch-all below
         bodyText = `<could not read response body: ${e?.message ?? e}>`;
       }
       /** @type {any} */
@@ -177,27 +225,34 @@ const putVersion = async function (sri4node, pluginConfig, db, versionApiDoc) {
         Array.isArray(body?.errors) &&
         body.errors.some((error) => error?.code === 'same.version')
       ) {
-        await db.any('DELETE FROM "versionsQueue" WHERE key = $1', versionApiDoc.key);
+        await removeFromVersionsQueue(sri4node, db, versionApiDoc.key);
         sri4node.debug('sri-audit', '[sri-audit] version was same version.');
       } else {
+        const loggedBody = truncate(
+          body && body.errors
+            ? JSON.stringify(body.errors, null, 2)
+            : typeof body === 'string'
+              ? body
+              : JSON.stringify(body),
+          settings.logBodyMaxBytes,
+        );
+        // sri4node.error only logs its first argument, so everything must be in one string
         sri4node.error(
-          `[putVersion] WARNING: putting doc with key ${versionApiDoc.key} failed with status code: ${resp.status}`,
-          truncate(
-            body && body.errors
-              ? JSON.stringify(body.errors, null, 2)
-              : typeof body === 'string'
-                ? body
-                : JSON.stringify(body),
-            settings.logBodyMaxBytes,
-          ),
+          `[putVersion] WARNING: putting doc with key ${versionApiDoc.key} failed with status code: ${resp.status}` +
+            redirectedInfo(resp) +
+            `: ${loggedBody || '<empty body>'}`,
         );
       }
     }
   } catch (error) {
-    sri4node.error(
-      'Could not connect to the /versions Api! Make sure the versions queue does not get stuck!',
+    // sri4node.error only logs its first argument, so pass one object (it will log the error
+    // structured, including its stack and cause)
+    sri4node.error({
+      msg:
+        `[putVersion] WARNING: failed to send version with key ${versionApiDoc?.key} to the /versions Api ` +
+        '(it stays in the versionsQueue)! Make sure the versions queue does not get stuck!',
       error,
-    );
+    });
     return;
   }
 };
@@ -217,7 +272,9 @@ async function runJob(sri4node, pluginConfig, db, jobkey) {
     //run it
     await putVersion(sri4node, pluginConfig, db, job.document);
   } catch (ex) {
-    sri4node.error('[sri-audit] WARNING: failed to handle ' + jobkey + ' error: ' + ex.message);
+    // sri4node.error only logs its first argument, so pass one object (it will log the error
+    // structured, including its stack and cause)
+    sri4node.error({ msg: `[sri-audit] WARNING: failed to handle job ${jobkey}`, error: ex });
   }
 }
 
@@ -324,6 +381,7 @@ exports = module.exports = {
    * Only exported for testing purposes.
    */
   _putVersion: putVersion,
+  _runJob: runJob,
   _retryDelay: retryDelay,
   _settings: settings,
 };

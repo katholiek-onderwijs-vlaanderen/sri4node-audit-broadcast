@@ -26,6 +26,7 @@ cfr. [keepachangelog.com](https://keepachangelog.com/en/1.1.0/)
 ### Changed
 
 - the delay between 2 retries (when the /versions api is unreachable or returns a 5xx status code) is now capped at 60 seconds. Before, the delay kept doubling, so after a long outage it could take hours or even days before a version was sent again.
+- sri4node `^2.3.50` is now a peer dependency: the plugin logs errors as one object (`{ msg, error }`), which needs the `sri4node.error` of recent versions to log the error with its stack and cause (and as structured json when `logdebug.json` is enabled).
 
 ### Fixed
 
@@ -33,6 +34,11 @@ cfr. [keepachangelog.com](https://keepachangelog.com/en/1.1.0/)
 - reading a response body from the /versions api can no longer hang forever (timeout of 10s), and logged response bodies are truncated
 - a JSON response from the /versions api is now recognized regardless of the exact content-type header (e.g. `application/json` without charset), so a 'same.version' error is no longer missed
 - an unexpected `errors` property in an error response from the /versions api (not an array, or containing null) no longer causes a TypeError (which was logged as 'Could not connect to the /versions Api!')
+- when the /versions api answered with an error, the response body was never visible in the logs: it was passed as a second argument to `sri4node.error`, which only logs its first argument. The body (or `<empty body>`) is now part of the logged message.
+- when fetch followed a redirect (for example of an oauth valve to its login page, when the request was not authenticated), the logged status code seemed to belong to the /versions api itself. The log now says to which url (without query string) the request was redirected.
+- any other failure while sending a version was logged as 'Could not connect to the /versions Api!', which was misleading. It is now logged as 'failed to send version with key <key> to the /versions Api'. When the version was sent, but removing it from the versionsQueue failed, this is now logged as such (instead of as a failure to send it).
+- when handling a job from the versionsQueue failed, only `error.message` was logged (so `undefined` for anything that is not an Error, and never the stack).
+- caught errors are now passed to `sri4node.error` as one object (`{ msg, error }`), so sri4node logs them with their stack and cause (for example the `ECONNRESET` behind `TypeError: fetch failed`), and as structured json when `logdebug.json` is enabled.
 
 ## [v2.3.13] - 2026-11-12
 

@@ -32,7 +32,10 @@
     "mocha": "^12.0.3",
     "prettier": "^3.2.5",
     "sinon": "^17.0.1",
-    "sri4node": "github:katholiek-onderwijs-vlaanderen/sri4node#v2.3.48"
+    "sri4node": "github:katholiek-onderwijs-vlaanderen/sri4node#v2.3.50"
+  },
+  "peerDependencies": {
+    "sri4node": "^2.3.50"
   },
   "repository": {
     "type": "git",
