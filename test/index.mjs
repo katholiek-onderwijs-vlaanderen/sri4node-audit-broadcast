@@ -4,12 +4,11 @@ import sinon from 'sinon';
 
 import * as sri4node from 'sri4node';
 
+// express only serves the mocked /versions api; the sri4node api under test runs on Hono
 import express from 'express'; // defazult import
+import { Hono } from 'hono';
 import { Server } from 'http';
 const { default: sleep } = await import('await-sleep');
-
-// should be useless as of node 18 I guess
-import fetch from 'node-fetch';
 
 // require the plugin
 const auditPluginCJS = await import('../js/index.js');
@@ -30,7 +29,7 @@ const {
  * Return the parsed JSON.
  *
  * @param {string} url
- * @param {import('node-fetch').RequestInit} fetchRequestOptions
+ * @param {RequestInit} fetchRequestOptions
  * @param {number} expectedResponseCode (default 200)
  * @returns {Promise<Record<string, any>>}
  */
@@ -647,19 +646,28 @@ describe('versionsQueue', function () {
   describe('runJob', function () {
     it('should log the error (as an object, together with the message) when the job cannot be loaded from the db', async () => {
       const fakeSri4node = createFakeSri4node();
-      const fakeDb = { one: sinon.stub().rejects(new Error('No data returned from the query.')) };
+      const fakeDb = { oneOrNone: sinon.stub().rejects(new Error('Connection terminated')) };
 
       await runJob(fakeSri4node, {}, fakeDb, 'abc-123');
 
       const { msg, error } = theLoggedErrorObject(fakeSri4node);
       assert.include(msg, 'failed to handle job abc-123');
       assert.instanceOf(error, Error);
-      assert.equal(error.message, 'No data returned from the query.');
+      assert.equal(error.message, 'Connection terminated');
+    });
+
+    it('should not log an error when the job is not in the queue anymore (already handled)', async () => {
+      const fakeSri4node = createFakeSri4node();
+      const fakeDb = { oneOrNone: sinon.stub().resolves(null) };
+
+      await runJob(fakeSri4node, {}, fakeDb, 'abc-123');
+
+      sinon.assert.notCalled(fakeSri4node.error);
     });
 
     it('should log something useful when the rejection is not an Error object', async () => {
       const fakeSri4node = createFakeSri4node();
-      const fakeDb = { one: sinon.stub().callsFake(() => Promise.reject('some string')) };
+      const fakeDb = { oneOrNone: sinon.stub().callsFake(() => Promise.reject('some string')) };
 
       await runJob(fakeSri4node, {}, fakeDb, 'abc-123');
 
@@ -673,7 +681,7 @@ describe('versionsQueue', function () {
       try {
         const fakeSri4node = { ...createFakeSri4node(), error: sri4node.error };
         const fakeDb = {
-          one: sinon
+          oneOrNone: sinon
             .stub()
             .rejects(new TypeError('fetch failed', { cause: new Error('connect ECONNRESET') })),
         };
@@ -708,7 +716,7 @@ function runTests(pluginModule, moduleType) {
     describe('Integration tests', () => {
       /** @type {import('sri4node').TSriServerInstance} */
       let sri4nodeServerInstance;
-      /** @type {Server} */
+      /** @type {ReturnType<typeof Bun.serve>} */
       let httpServer;
 
       /** @type {import('sri4node').TPluginConfig} */
@@ -732,8 +740,7 @@ function runTests(pluginModule, moduleType) {
       }
 
       before(async () => {
-        // express app
-        const app = express();
+        const app = new Hono({ strict: false });
         /**
          * @type {import('../js').TSri4NodeAuditBroadcastPluginConfig}
          */
@@ -822,16 +829,16 @@ function runTests(pluginModule, moduleType) {
         };
 
         // setup the sri4node server
-        sri4nodeServerInstance = await sri4node.configure(app, sriConfig);
-        // start listening
-        httpServer = app.listen(8642);
+        sri4nodeServerInstance = await sri4node.configure(sri4node.honoAdapter(app), sriConfig);
+        // start listening (idleTimeout 0: no timeout)
+        httpServer = Bun.serve({ port: 8642, fetch: app.fetch, idleTimeout: 0 });
 
         plugin = sriConfig.plugins[0];
       });
 
       after(async () => {
         try {
-          httpServer.close();
+          await httpServer.stop(true);
         } catch (e) {
           console.error('Error while closing http server:', e);
         }
@@ -844,7 +851,7 @@ function runTests(pluginModule, moduleType) {
         // }
 
         try {
-          sri4nodeServerInstance.close();
+          await sri4nodeServerInstance.close();
         } catch (e) {
           console.error('Error while closing sri4node server instance:', e);
         }

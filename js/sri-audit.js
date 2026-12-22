@@ -15,7 +15,7 @@ const versionsQueue = require('./versionsQueue');
 /**
  * This is the function that will be set as an after (insert/delete/update) hook in sri4node.
  *
- * @param {import('pg-promise').IDatabase<any>} tx database transaction from pg-promise
+ * @param {import('sri4node').TSriDb} tx database transaction
  * @param {TSri4NodeAuditBroadcastPluginConfig} pluginConfig
  * @param {import('sri4node').TSriRequest} sriRequest
  * @param {Array<{ permalink: string; incoming: Record<string, any>; stored: Record<string, any>;}>} elements
@@ -91,7 +91,7 @@ function sri4NodeAuditBroadcastPluginFactory(pluginConfig, sri4node) {
     uuid: 'f06cab52-eb87-11ee-9a22-00155d328834',
     /**
      * @param {import('sri4node').TSriConfig} sriConfig
-     * @param {import('pg-promise').IDatabase<any>} db
+     * @param {import('sri4node').TSriDatabase} db
      */
     install: async function (sriConfig, db) {
       const apiPaths = new Set(sriConfig.resources.map(({ type }) => type));
@@ -112,7 +112,7 @@ function sri4NodeAuditBroadcastPluginFactory(pluginConfig, sri4node) {
            );`;
       await db.query(create);
 
-      versionsQueue.init(pluginConfig, sriConfig, db, sri4node);
+      await versionsQueue.init(pluginConfig, sriConfig, db, sri4node);
 
       sriConfig.resources.forEach(
         (/** @type {import('sri4node').TResourceDefinition} */ resource) => {
@@ -157,7 +157,7 @@ function sri4NodeAuditBroadcastPluginFactory(pluginConfig, sri4node) {
       );
     },
     close: async () => {
-      versionsQueue.close();
+      await versionsQueue.close();
     },
   };
 }

@@ -8,14 +8,12 @@
   "author": "Katholiek Onderwijs Vlaanderen",
   "license": "private",
   "scripts": {
-    "test": "docker compose -f test/docker/docker-compose.yml down --remove-orphans --rmi=local && docker compose -f test/docker/docker-compose.yml up --wait postgres && docker compose -f test/docker/docker-compose.yml logs && mocha",
-    "test:skipintegrationtests": "SKIP_INTEGRATION_TESTS=true mocha",
+    "test": "docker compose -f test/docker/docker-compose.yml down --remove-orphans --rmi=local && docker compose -f test/docker/docker-compose.yml up --wait postgres && docker compose -f test/docker/docker-compose.yml logs && bun ./node_modules/mocha/bin/mocha.js",
+    "test:skipintegrationtests": "SKIP_INTEGRATION_TESTS=true bun ./node_modules/mocha/bin/mocha.js",
     "prepare": "if [ -d .git ]; then\n  git config core.hooksPath ./git-hooks && echo \"git core.hooksPath has been set to: $(git config core.hooksPath)\";\nelse\n  echo \"Not setting git core.hooksPath (installed as a dependency)\";\nfi\n"
   },
   "dependencies": {
     "fetch-retry": "^5.0.6",
-    "node-fetch": "^3.3.2",
-    "node-fetch-commonjs": "^3.3.2",
     "p-map": "^4.0.0",
     "p-queue": "^4.0.0",
     "recursive-iterator": "^3.3.0"
@@ -28,11 +26,12 @@
     "await-sleep": "^0.0.1",
     "chai": "^5.1.0",
     "express": "^4.19.2",
+    "hono": "^5.0.3",
     "lint-staged": "^15.2.2",
     "mocha": "^12.0.3",
     "prettier": "^3.2.5",
     "sinon": "^17.0.1",
-    "sri4node": "github:katholiek-onderwijs-vlaanderen/sri4node#v2.3.50"
+    "sri4node": "github:katholiek-onderwijs-vlaanderen/sri4node#experiment/openapi"
   },
   "peerDependencies": {
     "sri4node": "^2.3.50"

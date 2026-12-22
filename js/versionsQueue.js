@@ -2,7 +2,10 @@ const fetch = require('fetch-retry')(global.fetch);
 
 const PQueue = require('p-queue');
 const queue = new PQueue({ concurrency: 2 });
-const dblistener = require('./dblistener.js');
+/** the keys of the jobs that are in the queue (or running), so a job is never queued twice */
+const queuedKeys = new Set();
+/** @type {import('sri4node').TListenSubscription | undefined} */
+let listenSubscription;
 const { cleanupDocument } = require('./utils.js');
 
 /**
@@ -268,7 +271,12 @@ async function runJob(sri4node, pluginConfig, db, jobkey) {
   try {
     //get the item from the DB
     sri4node.debug('sri-audit', '[sri-audit] starting job ' + jobkey);
-    let job = await db.one('SELECT * FROM "versionsQueue" WHERE key = $1', jobkey);
+    let job = await db.oneOrNone('SELECT * FROM "versionsQueue" WHERE key = $1', jobkey);
+    if (job === null) {
+      // already handled (e.g. it was queued both at startup and by its notification)
+      sri4node.debug('sri-audit', '[sri-audit] job ' + jobkey + ' is not in the queue anymore');
+      return;
+    }
     //run it
     await putVersion(sri4node, pluginConfig, db, job.document);
   } catch (ex) {
@@ -279,26 +287,53 @@ async function runJob(sri4node, pluginConfig, db, jobkey) {
 }
 
 /**
+ * Adds the job to the queue, unless it is already in it.
  *
  * @param {TSri4Node} sri4node
  * @param {TSri4NodeAuditBroadcastPluginConfig} pluginConfig
  * @param {*} db
+ * @param {string} jobkey
+ */
+function enqueueJob(sri4node, pluginConfig, db, jobkey) {
+  if (queuedKeys.has(jobkey)) {
+    return;
+  }
+  queuedKeys.add(jobkey);
+  queue.add(async function () {
+    try {
+      await runJob(sri4node, pluginConfig, db, jobkey);
+    } finally {
+      queuedKeys.delete(jobkey);
+    }
+  });
+}
+
+/**
+ * LISTENs for the notifications of the trigger on "versionsQueue" (see installTriggers).
+ *
+ * @param {TSri4Node} sri4node
+ * @param {TSri4NodeAuditBroadcastPluginConfig} pluginConfig
+ * @param {import('sri4node').TSriDatabase} db
  */
 async function runListener(sri4node, pluginConfig, db) {
-  dblistener.connect(
+  let listenCount = 0;
+  // sri4node reconnects the LISTEN connection itself when it drops, and then calls onListen again
+  listenSubscription = await db.listen(
     'versionsQueueinserted',
-    function (err) {
-      sri4node.debug('sri-audit', err);
-    },
-    async function (job) {
-      if (job != 'test') {
-        queue.add(async function () {
-          await runJob(sri4node, pluginConfig, db, job);
-        });
+    (jobkey) => {
+      sri4node.debug('sri-audit', `[onNotification] Received version: ${jobkey}`);
+      if (jobkey !== 'test') {
+        enqueueJob(sri4node, pluginConfig, db, jobkey);
       }
     },
-    db,
-    sri4node,
+    async () => {
+      listenCount += 1;
+      if (listenCount > 1) {
+        // the notifications sent while the connection was down are lost: catch up from the table
+        sri4node.debug('sri-audit', '[sri-audit] listening again after a reconnect, catching up');
+        await runJobsFromDB(sri4node, pluginConfig, db);
+      }
+    },
   );
 }
 
@@ -312,10 +347,8 @@ async function runJobsFromDB(sri4node, pluginConfig, db) {
   const jobsToRun = await db.any('SELECT key FROM "versionsQueue"');
   sri4node.debug('sri-audit', '[sri-audit] found ' + jobsToRun.length + ' versions on startup');
   for (let job of jobsToRun) {
-    queue.add(async function () {
-      sri4node.debug('sri-audit', '[sri-audit] adding job ' + job.key + ' to queue');
-      await runJob(sri4node, pluginConfig, db, job.key);
-    });
+    sri4node.debug('sri-audit', '[sri-audit] adding job ' + job.key + ' to queue');
+    enqueueJob(sri4node, pluginConfig, db, job.key);
   }
 }
 
@@ -360,21 +393,26 @@ exports = module.exports = {
    *
    * @param {TSri4NodeAuditBroadcastPluginConfig} pluginConfig
    * @param {TSriConfig} _sriConfig
-   * @param {import('pg-promise').IDatabase} db
+   * @param {import('sri4node').TSriDatabase} db
    * @param {TSri4Node} sri4node
    */
   init: async function (pluginConfig, _sriConfig, db, sri4node) {
     sri4node.debug('sri-audit', '[init] Start version queue');
     await installTriggers(db);
+    // listen first: a version inserted in between is then queued once (by its notification or
+    // by runJobsFromDB), instead of not at all
+    await runListener(sri4node, pluginConfig, db);
     runJobsFromDB(sri4node, pluginConfig, db);
-    runListener(sri4node, pluginConfig, db);
   },
 
   /**
    * Tries to stop the listeners and close the connection to the database.
    */
   close: async () => {
-    dblistener.close();
+    if (listenSubscription) {
+      await listenSubscription.unlisten();
+      listenSubscription = undefined;
+    }
   },
 
   /**

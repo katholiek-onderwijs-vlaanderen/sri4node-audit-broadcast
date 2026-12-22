@@ -11,9 +11,17 @@ cfr. [keepachangelog.com](https://keepachangelog.com/en/1.1.0/)
 
 ## [Unreleased]
 
+For sri4node `experiment/openapi` (Bun, Hono, Bun.sql) only: it does not work with sri4node 2.3.x anymore.
+
 ### Added
 
 ### Changed
+
+- LISTEN on `versionsQueueinserted` with `db.listen` of sri4node instead of a direct pg-promise connection (`js/dblistener.js` is removed); sri4node reconnects by itself, so the process no longer exits after 20 failed reconnects
+- after a reconnect the versions inserted while the connection was down are picked up from `"versionsQueue"` (before, they were only sent after a restart)
+- at startup the plugin listens before it reads `"versionsQueue"`, so a version inserted in between is not missed
+- a version is never queued twice, and a job that was already handled is skipped instead of logged as an error
+- the tests run on Bun, the integration test runs sri4node on Hono
 
 ### Deprecated
 
